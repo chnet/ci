@@ -1,0 +1,13 @@
+# chnet/ci: zizmor config. All default audits stay on; nothing is switched off here.
+# Run: zizmor --config rulesets/zizmor.yml .github/workflows
+#
+# Exceptions: add them under `rules`, one location per entry, each with a reason comment
+# and the PR or issue that accepted it. Prefer an inline `# zizmor: ignore[<audit>]` comment
+# with the reason in the workflow itself when only one line is affected. Example, NOT enabled:
+#
+# rules:
+#   <audit-id>:
+#     ignore:
+#       # reason: <why this finding is safe here>, accepted in PR <number>
+#       - <workflow-file>.yml:<line>
+rules: {}

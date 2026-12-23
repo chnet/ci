@@ -1,0 +1,68 @@
+name: 'chnet golive-guard'
+description: >-
+  Aborts a deploy unless the chnet gate was green for exactly the tree of the deploy commit.
+  Run it as a separate job before the deploy job, with permissions contents: read and
+  actions: read only (no id-token, no environment). See README.md.
+
+inputs:
+  mode:
+    description: 'report-only (default): a missing gate gives a warning. enforce: a missing gate aborts.'
+    required: false
+    default: 'report-only'
+  commit:
+    description: 'The commit that will be deployed.'
+    required: false
+    default: ${{ github.sha }}
+  gate-workflow:
+    description: "Path of this repo's gate caller workflow."
+    required: false
+    default: '.github/workflows/gate.yml'
+  chnet-ci-shas:
+    description: 'Comma list of chnet/ci commit shas whose gate.yml counts. Empty = setup error.'
+    required: true
+  events:
+    description: 'Run events that count. schedule never counts.'
+    required: false
+    default: 'push,pull_request,workflow_dispatch'
+  branches:
+    description: 'Head branches whose gate runs count. A pull_request run also needs base main.'
+    required: false
+    default: 'release/next,hotfix/next'
+  wait-seconds:
+    description: 'Look again every 30 s for at most this long when no gate is found yet.'
+    required: false
+    default: '0'
+  max-age-days:
+    description: 'A gate run older than this does not count (keep it at most the gate retention-days).'
+    required: false
+    default: '30'
+  require-mode:
+    description: 'The gate mode that counts.'
+    required: false
+    default: 'full'
+  allow-sonar-waiver:
+    description: 'true = a result with a waived Sonar counts.'
+    required: false
+    default: 'false'
+  require-sonar:
+    description: 'false = a result whose Sonar step was skipped (no sonar-project) counts; for repos without a Sonar project.'
+    required: false
+    default: 'true'
+  token:
+    description: 'Token with contents: read and actions: read.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  status:
+    description: 'pass, warn or fail'
+  tree:
+    description: 'Tree sha of the deploy commit'
+  gate-run-id:
+    description: 'The gate run that counted (0 if none)'
+  reason:
+    description: 'One line, no host and no e-mail address'
+
+runs:
+  using: node24
+  main: main.mjs

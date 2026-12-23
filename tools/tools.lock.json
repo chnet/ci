@@ -1,0 +1,54 @@
+{
+  "schema": "chnet-tools/1",
+  "note": "Every tool is fetched from url and must match sha256 before it runs. An empty sha256 = unpinned = the check fails. Versions and sha256 values are filled in through a reviewed PR.",
+  "tools": {
+    "gitleaks": {
+      "version": "",
+      "kind": "archive",
+      "url": "",
+      "sha256": "",
+      "bin": "gitleaks",
+      "args": ["git", "--no-banner", "--redact", "--config", "{ci}/rulesets/gitleaks.toml", "--log-opts", "{base}..{head}"]
+    },
+    "actionlint": {
+      "version": "",
+      "kind": "archive",
+      "url": "",
+      "sha256": "",
+      "bin": "actionlint",
+      "args": []
+    },
+    "zizmor": {
+      "version": "",
+      "kind": "archive",
+      "url": "",
+      "sha256": "",
+      "bin": "zizmor",
+      "args": ["--config", "{ci}/rulesets/zizmor.yml", "--offline", ".github/workflows"]
+    },
+    "semgrep": {
+      "version": "",
+      "kind": "pip",
+      "url": "",
+      "sha256": "",
+      "bin": "semgrep",
+      "args": ["scan", "--metrics=off", "--error", "--config", "{ci}/rulesets/semgrep/chnet-js.yml", "--config", "{ci}/rulesets/semgrep/chnet-gha.yml"]
+    },
+    "checkov": {
+      "version": "",
+      "kind": "pip",
+      "url": "",
+      "sha256": "",
+      "bin": "checkov",
+      "args": ["--quiet", "--compact", "-d", "cdk.out", "--framework", "cloudformation"]
+    },
+    "sonar-scanner": {
+      "version": "",
+      "kind": "archive",
+      "url": "",
+      "sha256": "",
+      "bin": "bin/sonar-scanner",
+      "args": []
+    }
+  }
+}

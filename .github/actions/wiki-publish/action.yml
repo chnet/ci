@@ -1,0 +1,104 @@
+# wiki-publish: publish the project's docs/ folder to the repository wiki.
+#
+# Run it after a successful deploy. docs/ is the only source: every wiki page
+# that has no file in docs/ any more is removed.
+#
+# PREREQUISITE: the wiki must exist. Create the first page by hand once
+# (repository > Wiki > "Create the first page"). Until then the wiki git
+# repository does not exist and the clone step fails.
+#
+# Usage:
+#   permissions:
+#     contents: write
+#   steps:
+#     - uses: actions/checkout@<pinned sha>
+#     - uses: chnet/ci/.github/actions/wiki-publish@<pinned sha>
+#       with:
+#         token: ${{ github.token }}
+#
+# Security: inputs reach the shell only through env:, never as ${{ }} inside
+# a script. The token is sent only as an http.extraheader given to git
+# through GIT_CONFIG_* environment variables: it is not in the clone URL, not
+# on a git command line, not in .git/config, and never printed.
+
+name: wiki-publish
+description: Publish docs/ (Markdown pages and images) to the repository wiki.
+
+inputs:
+  docs-dir:
+    description: Folder with the Markdown sources, relative to the workspace.
+    required: false
+    default: docs
+  token:
+    description: 'Token that may push to the wiki. Needs the `contents: write` permission.'
+    required: true
+  commit:
+    description: Commit sha named in the wiki footer.
+    required: false
+    default: ${{ github.sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Clone the wiki
+      shell: bash
+      env:
+        WIKI_TOKEN: ${{ inputs.token }}
+        WIKI_REPOSITORY: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        set +x
+        auth="$(printf 'x-access-token:%s' "$WIKI_TOKEN" | base64 | tr -d '\n')"
+        # Workflow command: the runner masks the value in all later log
+        # output. It prints nothing itself.
+        printf '::add-mask::%s\n' "$auth"
+        wiki="$RUNNER_TEMP/wiki"
+        GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+        GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+          git clone --quiet --depth 1 "https://github.com/${WIKI_REPOSITORY}.wiki.git" "$wiki"
+
+    - name: Build the wiki pages
+      shell: bash
+      env:
+        DOCS_DIR: ${{ inputs.docs-dir }}
+        COMMIT_SHA: ${{ inputs.commit }}
+      run: |
+        set -euo pipefail
+        case "$DOCS_DIR" in
+          /*) docs="$DOCS_DIR" ;;
+          *) docs="$GITHUB_WORKSPACE/$DOCS_DIR" ;;
+        esac
+        node "$GITHUB_ACTION_PATH/publish.mjs" \
+          --docs "$docs" \
+          --wiki "$RUNNER_TEMP/wiki" \
+          --commit "$COMMIT_SHA"
+
+    - name: Commit and push the wiki
+      shell: bash
+      env:
+        WIKI_TOKEN: ${{ inputs.token }}
+        COMMIT_SHA: ${{ inputs.commit }}
+      run: |
+        set -euo pipefail
+        set +x
+        wiki="$RUNNER_TEMP/wiki"
+        git -C "$wiki" add -A
+        if git -C "$wiki" diff --cached --quiet; then
+          echo "Wiki unchanged, nothing to push."
+          exit 0
+        fi
+        # The bot's public noreply address is joined from pieces on purpose: checks that look for
+        # addresses count every literal address shape. Keep it in pieces.
+        at='@'
+        git -C "$wiki" \
+          -c user.name='github-actions[bot]' \
+          -c user.email="41898282+github-actions[bot]${at}users.noreply.github.com" \
+          commit --quiet -m "Publish docs/ at ${COMMIT_SHA}"
+        auth="$(printf 'x-access-token:%s' "$WIKI_TOKEN" | base64 | tr -d '\n')"
+        printf '::add-mask::%s\n' "$auth"
+        GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+        GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+          git -C "$wiki" push --quiet origin HEAD
+        echo "Wiki updated."

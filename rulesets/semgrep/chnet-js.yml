@@ -1,0 +1,98 @@
+# chnet/ci: local Semgrep rules for JavaScript and TypeScript. No registry rules.
+# Run: semgrep scan --metrics=off --config rulesets/semgrep/chnet-js.yml
+# An exception is a `nosemgrep: <rule-id>` comment on the finding's line, followed by the
+# reason in the same comment. No exception without a reason.
+rules:
+  - id: chnet-js-child-process-exec-concat
+    message: >-
+      A shell command is built by string concatenation or a template literal and run with
+      child_process exec or execSync. Any part of it can become shell code. Use execFile or
+      spawn with an argument array and no shell.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: security
+      cwe: 'CWE-78: OS Command Injection'
+    patterns:
+      - pattern-either:
+          # module object: const cp = require('child_process'); cp.exec(...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $CP = require('child_process');
+                      ...
+                  - pattern-inside: |
+                      $CP = require('node:child_process');
+                      ...
+                  - pattern-inside: |
+                      import * as $CP from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import * as $CP from 'node:child_process';
+                      ...
+                  - pattern-inside: |
+                      import $CP from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import $CP from 'node:child_process';
+                      ...
+              - pattern-either:
+                  - pattern: $CP.$EXEC($A + $B, ...)
+                  - pattern: $CP.$EXEC(`...${$X}...`, ...)
+          # bare call: import { exec } from 'child_process'; exec(...)
+          # (not tied to the import, so a same-named function elsewhere is flagged too)
+          - pattern: $EXEC($A + $B, ...)
+          - pattern: $EXEC(`...${$X}...`, ...)
+      - metavariable-regex:
+          metavariable: $EXEC
+          regex: ^(exec|execSync)$
+
+  - id: chnet-js-eval-or-new-function
+    message: >-
+      eval, new Function or Function(...) runs a string as code. Parse data with JSON.parse
+      and call real functions instead.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: security
+      cwe: 'CWE-95: Eval Injection'
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: Function(...)
+      - patterns:
+          - pattern: $G.eval(...)
+          - metavariable-regex:
+              metavariable: $G
+              regex: ^(globalThis|window|global|self)$
+
+  - id: chnet-js-tls-verify-off
+    message: >-
+      TLS certificate checks are switched off (rejectUnauthorized false, strictSSL false or
+      NODE_TLS_REJECT_UNAUTHORIZED 0). Any fetch, https or http client call made with it
+      trusts every certificate. Fix the trust store (NODE_EXTRA_CA_CERTS or the ca option).
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: security
+      cwe: 'CWE-295: Improper Certificate Validation'
+    # A regex rule on purpose: the option is often nested deep (agent, dispatcher, connect).
+    pattern-either:
+      - pattern-regex: >-
+          \brejectUnauthorized\s*[:=]\s*(false|0)\b
+      - pattern-regex: >-
+          \bstrictSSL\s*[:=]\s*false\b
+      - pattern-regex: >-
+          NODE_TLS_REJECT_UNAUTHORIZED['"\]]*\s*[:=]\s*['"]?0\b
+
+  - id: chnet-aws-access-key-id
+    message: >-
+      This looks like a hard-coded AWS access key id. Remove it, rotate the key, and load
+      credentials from the runtime role or the environment instead.
+    severity: ERROR
+    # generic: checks every file type, not only JavaScript and TypeScript.
+    languages: [generic]
+    metadata:
+      category: security
+      cwe: 'CWE-798: Use of Hard-coded Credentials'
+    pattern-regex: (?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])

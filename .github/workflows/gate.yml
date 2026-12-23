@@ -1,0 +1,636 @@
+# chnet gate — the one reusable quality gate of the CHnet repos (see README.md).
+#
+# A project calls it by FULL sha, and passes the same sha as `chnet-ci-sha`:
+#   jobs:
+#     gate:
+#       uses: chnet/ci/.github/workflows/gate.yml@<40-hex>   # chnet/ci <version>
+#       with: { mode: quick, chnet-ci-sha: <same 40-hex> }
+# The check name is `<caller job> / chnet gate`. Rights: contents read, and pull-requests read in the
+# gate job (identity of fork merges on a push to base-ref); the caller job must grant both. No
+# id-token, no AWS. chnet/ci itself is moved to runner.temp right after its checkout, so no command
+# of the project sees it in the workspace.
+# Sonar (full mode with a sonar-project) runs in its own job `chnet sonar`: with
+# `sonar-environment` set, that job uses the CALLER repo's environment of that name and its
+# SONAR_TOKEN environment secret wins over a repo secret of the same name; the caller must still
+# pass the secret by name (`secrets: SONAR_TOKEN: ...` or `secrets: inherit`), else it is empty.
+# Nothing here starts the Sonar server: it must be UP (sonar-up, or a caller job with
+# sonar-ensure-up before the gate), so no OIDC trust entry for chnet/ci is needed.
+# Every input reaches a shell through env, never through an expression inside `run:`.
+#
+# Result: artifact chnet-gate-<tree> with gate-result.json (schema chnet-gate/1). enforce false
+# (default) = report-only: the job is green unless a setup error happens; enforce true = red on a
+# blocking fail. The golive-guard action reads that artifact before a deploy.
+name: chnet gate
+
+on:
+  workflow_call:
+    inputs:
+      chnet-ci-sha:
+        description: 'The full sha of chnet/ci in the uses: line (the guard ties the result to it).'
+        type: string
+        required: true
+      mode:
+        description: 'quick (PR) or full (release candidate).'
+        type: string
+        default: quick
+      enforce:
+        description: 'false = report-only; true = a blocking fail makes the job red.'
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: 'Timeout of the gate job and of the Sonar job, each on its own (a caller can not set one on a reusable workflow). Check it against the first real runs.'
+        type: number
+        default: 30
+      checks:
+        description: 'Comma list of npm scripts to run (each must exist), e.g. lint,test,build. CHNET_GATE_MODE and CHNET_GATE_BASE are set.'
+        type: string
+        default: ''
+      checks-command:
+        description: 'One shell command of the project run as check `checks-command`, e.g. npm run validate. Runs in working-directory after the npm scripts.'
+        type: string
+        default: ''
+      checks-env:
+        description: 'Non-secret variables for checks and checks-command, one KEY=value per line (e.g. PUBLIC_* for a site build). Keys [A-Z][A-Z0-9_]*; GITHUB_*, ACTIONS_*, RUNNER_*, PATH, NODE_OPTIONS, NPM_CONFIG_*, BASH_ENV, ENV, LD_* and DYLD_* are refused.'
+        type: string
+        default: ''
+      install:
+        description: 'Run npm ci in working-directory before the checks.'
+        type: boolean
+        default: true
+      working-directory:
+        description: 'Directory of the root package.json.'
+        type: string
+        default: '.'
+      node-version:
+        type: string
+        default: '24'
+      runner:
+        type: string
+        default: ubuntu-latest
+      base-ref:
+        description: 'Branch the candidate is compared with (identity range for dispatch/push without before).'
+        type: string
+        default: main
+      identity-allowlist:
+        description: 'Allowlist file of the project.'
+        type: string
+        default: config/chnet-commit-emails.txt
+      standalone-lock-dirs:
+        description: 'Comma list of exact dirs with their own lockfile for the Dependabot exception, e.g. tools/lhci.'
+        type: string
+        default: ''
+      cve-runtime-dirs:
+        description: 'Comma list of runtime package dirs, relative to the repo root (not working-directory) (npm audit --omit=dev; high/critical with a fix blocks). All are scanned before the verdict. Every package-lock.json of the repo must be in this list or in cve-tooling-dirs, else a setup error.'
+        type: string
+        default: '.'
+      cve-tooling-dirs:
+        description: 'Comma list of build-tooling dirs, relative to the repo root (npm audit incl. dev; report only).'
+        type: string
+        default: ''
+      cve-exceptions:
+        description: 'CVE exception file (GHSA id, reason, expires), relative to the repo root.'
+        type: string
+        default: .github/cve-exceptions.json
+      sonar-project:
+        description: 'Sonar project key. Empty = Sonar skipped with a note (repos without a Sonar project).'
+        type: string
+        default: ''
+      sonar-host:
+        description: 'Sonar base URL https://<host>, written in the caller file (no default host in chnet/ci).'
+        type: string
+        default: ''
+      sonar-environment:
+        description: 'Environment of the CALLER repo for the Sonar job (e.g. sonar). Empty = no environment, SONAR_TOKEN as a repo secret.'
+        type: string
+        default: ''
+      sonar-waiver:
+        description: 'Owner waiver text: Sonar not run, status waived (the guard refuses it unless allow-sonar-waiver).'
+        type: string
+        default: ''
+      cdk-synth:
+        description: 'Run cdk-synth-command (full mode) and check the stacks against docs/architecture.'
+        type: boolean
+        default: false
+      cdk-synth-command:
+        description: 'The synth command of the project (with everything it needs before the synth).'
+        type: string
+        default: 'npm run cdk:synth'
+      checkov:
+        description: 'off | report | block (needs cdk-synth).'
+        type: string
+        default: report
+      knip:
+        description: 'off | report (uses the knip of the project devDependencies).'
+        type: string
+        default: 'off'
+      docs:
+        description: 'Run the docs check in full mode (needs docs/.golive.json and the pages).'
+        type: boolean
+        default: false
+      docs-exempt-paths:
+        description: 'Comma list of globs; a candidate that changes only these gives docs skipped (pass). No effect while docs is false. No default.'
+        type: string
+        default: ''
+      retention-days:
+        type: number
+        default: 90
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      AUTHOR_DOMAIN_DENYLIST:
+        description: 'Comma list of author e-mail domains that this project does not accept for merged fork PRs on base-ref. Needed only for such merges: unset = they fail.'
+        required: false
+    outputs:
+      result:
+        description: 'pass | fail | report-only'
+        value: ${{ jobs.gate.outputs.result }}
+      tree:
+        value: ${{ jobs.gate.outputs.tree }}
+      commit:
+        value: ${{ jobs.gate.outputs.commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Sonar, variant 1: with the caller repo's environment (environment secret SONAR_TOKEN).
+  sonar-env:
+    name: chnet sonar
+    if: inputs.mode == 'full' && inputs.sonar-project != '' && inputs.sonar-waiver == '' && inputs.sonar-environment != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: ${{ inputs.sonar-environment }}
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+      quality-gate: ${{ steps.scan.outputs.quality-gate }}
+      reason: ${{ steps.scan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chnet/ci
+          ref: ${{ inputs.chnet-ci-sha }}
+          path: .chnet-ci
+          persist-credentials: false
+      # same move as in the gate job: the scan of the project must not see the chnet/ci files
+      - name: Move chnet/ci out of the workspace
+        shell: bash
+        env:
+          CHNET_CI_SHA: ${{ inputs.chnet-ci-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CHNET_CI_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error title=chnet sonar::chnet-ci-sha is not a 40-hex sha"; exit 2; }
+          src="$GITHUB_WORKSPACE/.chnet-ci"
+          dst="$RUNNER_TEMP/chnet-ci"
+          [ -d "$src" ] && [ ! -L "$src" ] || { echo "::error title=chnet sonar::chnet/ci checkout missing"; exit 2; }
+          [ ! -e "$dst" ] || { echo "::error title=chnet sonar::$dst exists already"; exit 2; }
+          mv -- "$src" "$dst"
+          [ ! -e "$src" ] || { echo "::error title=chnet sonar::.chnet-ci is still in the workspace"; exit 2; }
+          [ "$(git -C "$dst" rev-parse HEAD)" = "$CHNET_CI_SHA" ] || { echo "::error title=chnet sonar::chnet/ci checkout is not chnet-ci-sha"; exit 2; }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      # probes the server, scans with the pinned sonar-scanner and waits for the quality gate; starts
+      # nothing (no AWS, no id-token). A server that is not UP gives status fail with a reason.
+      - id: scan
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.sonar-project }}
+          HOST: ${{ inputs.sonar-host }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          CI_DIR: ${{ runner.temp }}/chnet-ci
+          WORK: ${{ runner.temp }}/chnet-sonar
+        run: bash "$CI_DIR/sonar/scan.sh"
+
+  # Sonar, variant 2: no environment (SONAR_TOKEN as a repo secret passed by the caller).
+  sonar-repo:
+    name: chnet sonar
+    if: inputs.mode == 'full' && inputs.sonar-project != '' && inputs.sonar-waiver == '' && inputs.sonar-environment == ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+      quality-gate: ${{ steps.scan.outputs.quality-gate }}
+      reason: ${{ steps.scan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chnet/ci
+          ref: ${{ inputs.chnet-ci-sha }}
+          path: .chnet-ci
+          persist-credentials: false
+      - name: Move chnet/ci out of the workspace
+        shell: bash
+        env:
+          CHNET_CI_SHA: ${{ inputs.chnet-ci-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CHNET_CI_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error title=chnet sonar::chnet-ci-sha is not a 40-hex sha"; exit 2; }
+          src="$GITHUB_WORKSPACE/.chnet-ci"
+          dst="$RUNNER_TEMP/chnet-ci"
+          [ -d "$src" ] && [ ! -L "$src" ] || { echo "::error title=chnet sonar::chnet/ci checkout missing"; exit 2; }
+          [ ! -e "$dst" ] || { echo "::error title=chnet sonar::$dst exists already"; exit 2; }
+          mv -- "$src" "$dst"
+          [ ! -e "$src" ] || { echo "::error title=chnet sonar::.chnet-ci is still in the workspace"; exit 2; }
+          [ "$(git -C "$dst" rev-parse HEAD)" = "$CHNET_CI_SHA" ] || { echo "::error title=chnet sonar::chnet/ci checkout is not chnet-ci-sha"; exit 2; }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - id: scan
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.sonar-project }}
+          HOST: ${{ inputs.sonar-host }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          CI_DIR: ${{ runner.temp }}/chnet-ci
+          WORK: ${{ runner.temp }}/chnet-sonar
+        run: bash "$CI_DIR/sonar/scan.sh"
+
+  gate:
+    name: chnet gate
+    needs: [sonar-env, sonar-repo]
+    # runs also when a Sonar job was skipped or failed; the Sonar result is read from its outputs
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      # check-main-identity: is a GitHub-committed commit on base-ref the merge of a merged PR?
+      pull-requests: read
+    outputs:
+      result: ${{ steps.assemble.outputs.result }}
+      tree: ${{ steps.plan.outputs.tree }}
+      commit: ${{ steps.plan.outputs.commit }}
+    # CHECKS and CI_DIR are set by the step "Move chnet/ci out of the workspace": the runner context
+    # is not available in jobs.<job_id>.env.
+    env:
+      CHNET_GATE_MODE: ${{ inputs.mode }}
+      CHNET_GATE_ENFORCE: ${{ inputs.enforce }}
+      CHNET_CI_SHA: ${{ inputs.chnet-ci-sha }}
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # actions/checkout only writes inside the workspace, so chnet/ci lands in .chnet-ci first and
+      # is moved to runner.temp before any command of the project runs. A caller's `eslint .`,
+      # `prettier --check .` or Sonar scan then never sees the chnet/ci files.
+      - name: Check out chnet/ci at the pinned sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chnet/ci
+          ref: ${{ inputs.chnet-ci-sha }}
+          path: .chnet-ci
+          persist-credentials: false
+
+      - name: Move chnet/ci out of the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHNET_CI_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error title=chnet gate::chnet-ci-sha is not a 40-hex sha"; exit 2; }
+          src="$GITHUB_WORKSPACE/.chnet-ci"
+          dst="$RUNNER_TEMP/chnet-ci"
+          [ -d "$src" ] && [ ! -L "$src" ] || { echo "::error title=chnet gate::chnet/ci checkout missing"; exit 2; }
+          [ ! -e "$dst" ] || { echo "::error title=chnet gate::$dst exists already"; exit 2; }
+          mv -- "$src" "$dst"
+          [ ! -e "$src" ] || { echo "::error title=chnet gate::.chnet-ci is still in the workspace"; exit 2; }
+          [ "$(git -C "$dst" rev-parse HEAD)" = "$CHNET_CI_SHA" ] || { echo "::error title=chnet gate::chnet/ci checkout is not chnet-ci-sha"; exit 2; }
+          {
+            echo "CI_DIR=$dst"
+            echo "CHECKS=$RUNNER_TEMP/chnet-checks"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ inputs.base-ref }}
+          IN_CHECKS: ${{ inputs.checks }}
+          IN_CHECKS_CMD: ${{ inputs.checks-command }}
+          IN_CHECKS_ENV: ${{ inputs.checks-env }}
+          IN_INSTALL: ${{ inputs.install }}
+          IN_SONAR: ${{ inputs.sonar-project }}
+          IN_CDK: ${{ inputs.cdk-synth }}
+          IN_CHECKOV: ${{ inputs.checkov }}
+          IN_KNIP: ${{ inputs.knip }}
+          IN_DOCS: ${{ inputs.docs }}
+        run: |
+          set -euo pipefail
+          [[ "$CHNET_CI_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error title=chnet gate::chnet-ci-sha is not a 40-hex sha"; exit 2; }
+          [ "$(git -C "$CI_DIR" rev-parse HEAD)" = "$CHNET_CI_SHA" ] || { echo "::error title=chnet gate::chnet/ci checkout is not chnet-ci-sha"; exit 2; }
+          case "$CHNET_GATE_MODE" in quick | full) ;; *) echo "::error title=chnet gate::mode must be quick or full"; exit 2 ;; esac
+          case "$IN_CHECKOV" in off | report | block) ;; *) echo "::error title=chnet gate::checkov must be off, report or block"; exit 2 ;; esac
+          case "$IN_KNIP" in off | report) ;; *) echo "::error title=chnet gate::knip must be off or report"; exit 2 ;; esac
+          [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error title=chnet gate::bad base-ref"; exit 2; }
+          commit=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          head=$commit
+          case "$EVENT" in
+            pull_request) base=$PR_BASE; head=$PR_HEAD ;;
+            push) base=$BEFORE ;;
+            *) base='' ;;
+          esac
+          if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git merge-base "origin/$BASE_REF" HEAD)
+          fi
+          # quick and full: identity, CVE, secret scan and workflow lint always block
+          req=identity,cve,gitleaks,actionlint
+          [ "$IN_INSTALL" != true ] || req="$req,install"
+          IFS=',' read -r -a scripts <<< "$IN_CHECKS"
+          for s in "${scripts[@]}"; do
+            s=$(printf '%s' "$s" | tr -d ' ')
+            [ -n "$s" ] || continue
+            [[ "$s" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || { echo "::error title=chnet gate::bad check name '$s'"; exit 2; }
+            req="$req,npm-$s"
+          done
+          [ -z "$IN_CHECKS_CMD" ] || req="$req,checks-command"
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            key=${line%%=*}
+            [ "$key" != "$line" ] || { echo "::error title=chnet gate::checks-env line without =" ; exit 2; }
+            [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "::error title=chnet gate::checks-env: bad key"; exit 2; }
+            case "$key" in
+              GITHUB_* | ACTIONS_* | RUNNER_* | PATH | NODE_OPTIONS | NPM_CONFIG_* | BASH_ENV | ENV | LD_* | DYLD_*) echo "::error title=chnet gate::checks-env: key $key is refused"; exit 2 ;;
+            esac
+          done <<< "$IN_CHECKS_ENV"
+          if [ "$CHNET_GATE_MODE" = full ]; then
+            req="$req,zizmor,semgrep,sonar"
+            [ "$IN_CDK" != true ] || req="$req,cdk-synth"
+            [ "$IN_CDK" != true ] || [ "$IN_CHECKOV" = off ] || req="$req,checkov"
+            [ "$IN_KNIP" = off ] || req="$req,knip"
+            [ "$IN_DOCS" != true ] || req="$req,docs-check"
+          fi
+          mkdir -p "$CHECKS"
+          {
+            echo "commit=$commit"
+            echo "tree=$tree"
+            echo "base=$base"
+            echo "head=$head"
+            echo "required=$req"
+            echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+          echo "candidate $commit tree $tree, range $base..$head, checks $req"
+
+      # Fork exemption:
+      # - a pull_request from a fork: identity is skipped (not a fail); its merge is checked on the push;
+      # - a push to base-ref: check-main-identity.mjs (CHnet author passes; a Dependabot commit passes
+      #   when the API confirms signature, web-flow and a merged PR that Dependabot's account opened, as
+      #   its squash merge or as one of its commits; any other outside author passes only
+      #   as the GitHub squash merge of a merged PR, API-confirmed, and only when its domain is not in
+      #   AUTHOR_DOMAIN_DENYLIST; unset = it fails). Needs pull-requests: read;
+      # - every other event: check-commit-identity.mjs, as before. The Dependabot exception gets the
+      #   actor only when the PR author is the actor of this event (a human push on a bot PR is no bot).
+      - name: Identity
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RANGE: ${{ steps.plan.outputs.base }}..${{ steps.plan.outputs.head }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REF: ${{ inputs.base-ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          AUTHOR_DOMAIN_DENYLIST: ${{ secrets.AUTHOR_DOMAIN_DENYLIST }}
+          CHNET_EMAILS_FILE: ${{ inputs.identity-allowlist }}
+          CHNET_STANDALONE_LOCK_DIRS: ${{ inputs.standalone-lock-dirs }}
+        run: |
+          rec() { node "$CI_DIR/result/record.mjs" "$CHECKS" identity "$@"; }
+          if [ ! -f "$CHNET_EMAILS_FILE" ]; then
+            rec fail "allowlist file missing"
+          elif [ "$EVENT" = pull_request ] && [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            rec skipped "fork pull request: identity is checked on the push of its merge to $BASE_REF"
+          elif [ "$EVENT" = push ] && [ "$GITHUB_REF" = "refs/heads/$BASE_REF" ]; then
+            if node "$CI_DIR/identity/check-main-identity.mjs"; then
+              rec pass
+            else
+              rec fail "foreign commit identity on $BASE_REF (see the step log)"
+            fi
+          else
+            # a tag push also checks the tagger e-mail (--tag); the Dependabot exception never applies to tags
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              obj=$(git rev-parse --verify -q "$GITHUB_REF") || obj=''
+              set -- --tag "$obj"
+            else
+              actor=$ACTOR
+              if [ "$EVENT" = pull_request ] && [ "$PR_AUTHOR" != "$ACTOR" ]; then actor=''; fi
+              set -- --branch "$BRANCH" --actor "$actor"
+            fi
+            if [ "$1" = --tag ] && [ -z "$2" ]; then
+              rec fail "tag object not found"
+            elif node "$CI_DIR/identity/check-commit-identity.mjs" --range "$RANGE" "$@"; then
+              rec pass
+            else
+              rec fail "foreign commit identity (see the step log)"
+            fi
+          fi
+
+      - name: Install
+        if: inputs.install
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if npm ci --no-audit --no-fund; then
+            node "$CI_DIR/result/record.mjs" "$CHECKS" install pass
+          else
+            node "$CI_DIR/result/record.mjs" "$CHECKS" install fail "npm ci failed"
+          fi
+
+      - name: Project checks
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          IN_CHECKS: ${{ inputs.checks }}
+          IN_CHECKS_CMD: ${{ inputs.checks-command }}
+          IN_CHECKS_ENV: ${{ inputs.checks-env }}
+          CHNET_GATE_BASE: ${{ steps.plan.outputs.base }}
+        run: |
+          # checks-env: keys were checked in Plan; values are exported as plain text, never evaluated
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            export "${line%%=*}=${line#*=}"
+          done <<< "$IN_CHECKS_ENV"
+          IFS=',' read -r -a scripts <<< "$IN_CHECKS"
+          for s in "${scripts[@]}"; do
+            s=$(printf '%s' "$s" | tr -d ' ')
+            [ -n "$s" ] || continue
+            if ! node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$s"; then
+              node "$CI_DIR/result/record.mjs" "$CHECKS" "npm-$s" fail "npm script $s missing"
+            elif npm run "$s"; then
+              node "$CI_DIR/result/record.mjs" "$CHECKS" "npm-$s" pass
+            else
+              node "$CI_DIR/result/record.mjs" "$CHECKS" "npm-$s" fail "npm run $s failed"
+            fi
+          done
+          if [ -n "$IN_CHECKS_CMD" ]; then
+            if bash -c "$IN_CHECKS_CMD"; then
+              node "$CI_DIR/result/record.mjs" "$CHECKS" checks-command pass
+            else
+              node "$CI_DIR/result/record.mjs" "$CHECKS" checks-command fail "checks-command failed"
+            fi
+          fi
+
+      - name: CVE (all dirs first, then the verdict)
+        # runs at the repo root on purpose: the lockfile census covers the whole repo
+        shell: bash
+        env:
+          RT: ${{ inputs.cve-runtime-dirs }}
+          TL: ${{ inputs.cve-tooling-dirs }}
+          EXC: ${{ inputs.cve-exceptions }}
+        run: |
+          # the step shell runs with -e: keep the exit code instead of stopping here
+          rc=0
+          node "$CI_DIR/cve/npm-audit-gate.mjs" --runtime "$RT" --tooling "$TL" --exceptions "$EXC" --report "$CHECKS/cve-report.json" || rc=$?
+          case "$rc" in
+            0) node "$CI_DIR/result/record.mjs" "$CHECKS" cve pass ;;
+            1) node "$CI_DIR/result/record.mjs" "$CHECKS" cve fail "runtime high/critical with a fix, or a runtime scan error" ;;
+            *) node "$CI_DIR/result/record.mjs" "$CHECKS" cve fail "CVE setup error (exceptions file, inputs, or an unlisted lockfile)" ;;
+          esac
+
+      - name: CDK synth
+        if: inputs.mode == 'full' && inputs.cdk-synth
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ inputs.cdk-synth-command }}
+        run: |
+          if bash -c "$CMD"; then
+            node "$CI_DIR/result/record.mjs" "$CHECKS" cdk-synth pass
+          else
+            node "$CI_DIR/result/record.mjs" "$CHECKS" cdk-synth fail "cdk synth failed"
+          fi
+
+      - name: Pinned tools (gitleaks, actionlint; full also zizmor, semgrep, checkov)
+        shell: bash
+        env:
+          BASE: ${{ steps.plan.outputs.base }}
+          HEAD: ${{ steps.plan.outputs.head }}
+          IN_CDK: ${{ inputs.cdk-synth }}
+          IN_CHECKOV: ${{ inputs.checkov }}
+          WORK: ${{ runner.temp }}/chnet-tools
+        run: |
+          tools="gitleaks actionlint"
+          [ "$CHNET_GATE_MODE" != full ] || tools="$tools zizmor semgrep"
+          for t in $tools; do
+            node "$CI_DIR/tools/run-tool.mjs" "$t" --checks "$CHECKS" --work "$WORK" --ci "$CI_DIR" --base "$BASE" --head "$HEAD"
+          done
+          [ "$CHNET_GATE_MODE" = full ] || exit 0
+          if [ "$IN_CDK" = true ] && [ "$IN_CHECKOV" != off ]; then
+            nb=--non-blocking
+            [ "$IN_CHECKOV" != block ] || nb=
+            node "$CI_DIR/tools/run-tool.mjs" checkov --checks "$CHECKS" --work "$WORK" --ci "$CI_DIR" $nb
+          fi
+
+      - name: knip (report)
+        if: inputs.mode == 'full' && inputs.knip == 'report'
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if npx --no -- knip; then
+            node "$CI_DIR/result/record.mjs" "$CHECKS" knip pass "" --non-blocking
+          else
+            node "$CI_DIR/result/record.mjs" "$CHECKS" knip fail "knip findings (report only)" --non-blocking
+          fi
+
+      - name: Sonar (result of the chnet sonar job)
+        if: inputs.mode == 'full'
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.sonar-project }}
+          WAIVER: ${{ inputs.sonar-waiver }}
+          S_ENV: ${{ needs.sonar-env.result }}
+          S_REPO: ${{ needs.sonar-repo.result }}
+          ST: ${{ needs.sonar-env.outputs.status || needs.sonar-repo.outputs.status }}
+          QG: ${{ needs.sonar-env.outputs.quality-gate || needs.sonar-repo.outputs.quality-gate }}
+          WHY: ${{ needs.sonar-env.outputs.reason || needs.sonar-repo.outputs.reason }}
+        run: |
+          sonar_file() { node -e 'const [f,p,s,q,r]=process.argv.slice(1);require("fs").writeFileSync(f,JSON.stringify({project:p,status:s,quality_gate:q,reason:r})+"\n")' "$CHECKS/sonar.json" "$PROJECT" "$1" "$2" "$3"; }
+          if [ -n "$WAIVER" ]; then
+            sonar_file waived '' "owner waiver: $WAIVER"
+            node "$CI_DIR/result/record.mjs" "$CHECKS" sonar pass "waived by the owner"
+          elif [ -z "$PROJECT" ]; then
+            sonar_file skipped '' 'no sonar-project'
+            node "$CI_DIR/result/record.mjs" "$CHECKS" sonar skipped "no sonar-project (repo without Sonar)" --non-blocking
+          elif [ "$ST" = pass ]; then
+            sonar_file pass "$QG" ''
+            node "$CI_DIR/result/record.mjs" "$CHECKS" sonar pass
+          else
+            why=${WHY:-sonar job did not finish (env $S_ENV, repo $S_REPO)}
+            sonar_file fail "$QG" "$why"
+            node "$CI_DIR/result/record.mjs" "$CHECKS" sonar fail "$why"
+          fi
+
+      - name: Docs check
+        if: inputs.mode == 'full' && inputs.docs
+        shell: bash
+        env:
+          EXEMPT: ${{ inputs.docs-exempt-paths }}
+          CDK: ${{ inputs.cdk-synth }}
+          WD: ${{ inputs.working-directory }}
+        run: |
+          cdk=()
+          [ "$CDK" != true ] || cdk=(--cdk-out "$WD/cdk.out")
+          if node "$CI_DIR/docs-check/docs-check.mjs" --root . --exempt "$EXEMPT" "${cdk[@]}" --report "$CHECKS/docs.json"; then
+            st=$(node -p 'require(process.argv[1]).status' "$CHECKS/docs.json")
+            node "$CI_DIR/result/record.mjs" "$CHECKS" docs-check "$st"
+          else
+            node "$CI_DIR/result/record.mjs" "$CHECKS" docs-check fail "docs check failed (see the step log)"
+          fi
+
+      - name: Assemble the result
+        id: assemble
+        if: always()
+        shell: bash
+        env:
+          CHNET_GATE_COMMIT: ${{ steps.plan.outputs.commit }}
+          CHNET_GATE_TREE: ${{ steps.plan.outputs.tree }}
+          CHNET_GATE_STARTED: ${{ steps.plan.outputs.started }}
+          REQUIRED: ${{ steps.plan.outputs.required }}
+        run: |
+          set +e
+          node "$CI_DIR/result/assemble.mjs" --dir "$CHECKS" --required "$REQUIRED" --out gate-result.json
+          rc=$?
+          set -e
+          echo "result=$(node -p 'require("./gate-result.json").result' 2>/dev/null || echo fail)" >> "$GITHUB_OUTPUT"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the result
+        if: always() && steps.plan.outputs.tree != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chnet-gate-${{ steps.plan.outputs.tree }}
+          path: gate-result.json
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Verdict
+        if: always()
+        shell: bash
+        env:
+          RC: ${{ steps.assemble.outputs.rc }}
+        run: |
+          [ "$RC" = 0 ] || { echo "chnet gate: exit $RC"; exit 1; }

@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+# chnet/ci template: husky pre-commit hook (POSIX sh, husky v9 style: no husky.sh line).
+# Copy to .husky/pre-commit. Fast local checks only; CI re-runs them.
+
+# Lint and format the staged files (config: "lint-staged" in package.json).
+# --no: never download lint-staged on the fly; it must be a devDependency.
+npx --no -- lint-staged || exit 1
+
+# Compile check (runs only if package.json has a "build" script).
+npm run --if-present build || exit 1

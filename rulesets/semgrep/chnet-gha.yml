@@ -1,0 +1,71 @@
+# chnet/ci: local Semgrep rules for GitHub Actions workflows. No registry rules.
+# Run: semgrep scan --metrics=off --config rulesets/semgrep/chnet-gha.yml .github/workflows
+# An exception is a `nosemgrep: <rule-id>` comment on the finding's line, followed by the
+# reason in the same comment. No exception without a reason.
+rules:
+  - id: chnet-gha-event-expression-in-run
+    message: >-
+      A github.event expression is expanded straight into a run script. Titles, bodies, branch
+      names and similar event fields are attacker-controlled text and become shell code here.
+      Pass the value through env and use the quoted variable in the script instead.
+    severity: ERROR
+    languages: [yaml]
+    metadata:
+      category: security
+      cwe: 'CWE-78: OS Command Injection'
+    patterns:
+      - pattern-inside: 'steps: [...]'
+      - pattern: 'run: $SHELL'
+      - metavariable-pattern:
+          metavariable: $SHELL
+          language: generic
+          patterns:
+            - pattern-regex: \$\{\{\s*github\.event\.
+
+  - id: chnet-gha-pull-request-target-checkout-head
+    message: >-
+      A pull_request_target workflow checks out the head of the pull request. That code runs
+      with the base repository's secrets and write token. Use pull_request instead, or never
+      run, build or install anything from the checked-out head.
+    severity: ERROR
+    languages: [yaml]
+    metadata:
+      category: security
+      cwe: 'CWE-829: Inclusion of Functionality from Untrusted Control Sphere'
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              on:
+                ...
+                pull_request_target: ...
+                ...
+              ...
+          - pattern-inside: |
+              on: [..., pull_request_target, ...]
+              ...
+          - pattern-inside: |
+              on: pull_request_target
+              ...
+      - pattern-inside: |
+          jobs:
+            ...
+            $JOB:
+              ...
+              steps:
+                ...
+              ...
+            ...
+      - pattern: |
+          uses: $ACTION
+          with:
+            ...
+            ref: $REF
+            ...
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: ^actions/checkout@
+      - metavariable-pattern:
+          metavariable: $REF
+          language: generic
+          patterns:
+            - pattern-regex: github\.event\.pull_request\.(head|merge_commit_sha)|github\.head_ref|refs/pull/

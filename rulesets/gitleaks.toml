@@ -1,0 +1,20 @@
+# chnet/ci: gitleaks config. All default gitleaks rules, nothing switched off.
+# Run: gitleaks git --config rulesets/gitleaks.toml   (or: gitleaks dir ... for a plain folder)
+title = "chnet gitleaks config"
+
+[extend]
+useDefault = true
+
+# Allowlist: EMPTY on purpose.
+# No path is allowlisted yet, because no test fixture has been checked and shown to be
+# clearly fake. To add one, all of this must hold:
+#   - the value is clearly fake (made up, not a real key in a different shape), and
+#   - the path is as narrow as possible (one file or one fixture folder, never **/test/**), and
+#   - the reason is written next to the entry, with the PR that added it.
+# Paths are regular expressions, not globs. Example, NOT enabled:
+#
+# [allowlist]
+# description = "fake fixtures, checked in PR <number>"
+# paths = [
+#   '''(^|/)test/fixtures/fake-credentials\.json$''',
+# ]

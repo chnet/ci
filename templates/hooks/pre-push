@@ -1,0 +1,35 @@
+#!/usr/bin/env sh
+# chnet/ci template: husky pre-push hook (POSIX sh). Copy to .husky/pre-push.
+#
+# Commit identity rule: every pushed commit must carry an allowed author AND committer e-mail
+# from the project's allowlist (default config/chnet-commit-emails.txt, override with
+# CHNET_EMAILS_FILE). git passes the remote name ($1) and URL ($2) as arguments and the refs
+# on stdin; the check reads them from stdin, so nothing before it may read stdin.
+# The check is copied from chnet/ci to scripts/chnet-ci/: check-commit-identity.mjs and the two files
+# it imports, lib/chnet-context.mjs and lib/dependabot-exemption.mjs.
+# CI re-checks the PR range. Never `git push --no-verify`: it skips this check too.
+
+CHECK="scripts/chnet-ci/check-commit-identity.mjs"
+: "${CHNET_EMAILS_FILE:=config/chnet-commit-emails.txt}"
+export CHNET_EMAILS_FILE
+
+if [ ! -f "$CHECK" ]; then
+  echo "pre-push: $CHECK is missing; vendor it from chnet/ci. Push refused." >&2
+  exit 1
+fi
+if [ ! -f "$CHNET_EMAILS_FILE" ]; then
+  echo "pre-push: allowlist $CHNET_EMAILS_FILE is missing. Push refused." >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-push: node is not on PATH; the identity check cannot run. Push refused." >&2
+  exit 1
+fi
+
+if ! node "$CHECK" --pre-push "$1" "$2"; then
+  echo "pre-push: commit identity check failed. Push refused." >&2
+  exit 1
+fi
+
+# Project-specific checks (for example a local quality gate) go below this line.
+# Keep the identity check above them, so a skip switch for those checks never skips it.

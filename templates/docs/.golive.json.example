@@ -1,0 +1,10 @@
+{
+  "schema": "chnet-golive/1",
+  "reviewed_commit": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+  "pages": [
+    "docs/operations/README.md",
+    "docs/product/README.md",
+    "docs/architecture/07-deployment-view.md"
+  ],
+  "no_change_reason": ""
+}

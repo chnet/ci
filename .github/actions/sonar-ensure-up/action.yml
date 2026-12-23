@@ -1,0 +1,48 @@
+name: chnet sonar-ensure-up
+description: >-
+  Probe-first start of the shared SonarQube server and its database. If the status URL answers UP,
+  nothing is started. Otherwise the database and the server are started and the status URL is
+  polled until UP. No fallback ids: an id comes from the input or from SSM, and an id that can not
+  be read is an error (fail closed). The calling job needs `id-token: write`, the Sonar CI role
+  (environment `sonar`) and AWS credentials configured before this step.
+inputs:
+  status-url:
+    description: 'Full URL of /api/system/status of the Sonar server (required; no default host in chnet/ci).'
+    required: true
+  sonar-instance-id:
+    description: 'EC2 instance id of the server. Empty = read SSM parameter sonar-instance-param.'
+    required: false
+    default: ''
+  sonar-instance-param:
+    description: 'SSM parameter holding the server instance id. Needed when sonar-instance-id is empty.'
+    required: false
+    default: ''
+  db-instance-id:
+    description: 'RDS instance id of the database. Empty = read SSM parameter db-instance-param.'
+    required: false
+    default: ''
+  db-instance-param:
+    description: 'SSM parameter holding the database instance id. Needed when db-instance-id is empty.'
+    required: false
+    default: ''
+  wait-seconds:
+    description: 'How long to wait for UP after a start.'
+    required: false
+    default: '600'
+outputs:
+  started:
+    description: 'true when this step started something, false when the server was already UP.'
+    value: ${{ steps.up.outputs.started }}
+runs:
+  using: composite
+  steps:
+    - id: up
+      shell: bash
+      env:
+        STATUS_URL: ${{ inputs.status-url }}
+        SONAR_ID_IN: ${{ inputs.sonar-instance-id }}
+        SONAR_PARAM: ${{ inputs.sonar-instance-param }}
+        DB_ID_IN: ${{ inputs.db-instance-id }}
+        DB_PARAM: ${{ inputs.db-instance-param }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
+      run: bash "$GITHUB_ACTION_PATH/ensure-up.sh"
